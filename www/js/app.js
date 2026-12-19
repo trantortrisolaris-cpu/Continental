@@ -1,11 +1,16 @@
 // Interfaz de usuario del Continental.
 import {
-  RULES_TEXT, ROUNDS, contractLabel, cardLabel, SUIT_SYMBOL, RANK_LABEL, SUITS, isJoker,
+  RULES_TEXT, ROUNDS, contractLabel, RANK_LABEL, SUITS, isJoker,
   findContract, buildMeld, MAX_PLAYERS, MIN_PLAYERS,
 } from './rules.js';
 import { createGame, ranking } from './engine.js';
 import { HostSession, ClientSession, loadSavedGame, clearSavedGame } from './session.js';
 import { HostNet, ClientNet, peerAvailable } from './net.js';
+import {
+  installSprite, cardFaceSVG, cardBackSVG, cardTag, icon, avatarHTML, avatarColor, tilt, suitIcon,
+} from './graphics.js';
+
+installSprite();
 
 const $app = document.getElementById('app');
 const BOT_NAMES = ['Lola', 'Paco', 'Carmen', 'Manolo', 'Pepa', 'Antonio', 'Rosario', 'Curro'];
@@ -27,6 +32,9 @@ const ui = {
   lastLogSeq: 0,
   overlay: null,
   disconnected: false,
+  // Para animar solo lo que cambia entre dibujados
+  prevDiscardId: null,
+  prevMelds: new Map(),
 };
 
 // ---------- utilidades ----------
@@ -56,18 +64,15 @@ function vibrate(ms = 30) {
   try { navigator.vibrate?.(ms); } catch { /* nada */ }
 }
 
-function cardHTML(c, { cls = '', rep = null, attrs = '' } = {}) {
+// cls 'sm' o 'xs' usan la cara compacta (índice grande), pensada para cartas pequeñas.
+function cardHTML(c, { cls = '', rep = null, repSuit = null, attrs = '', style = '' } = {}) {
   if (!c) return `<div class="card empty ${cls}" ${attrs}></div>`;
-  if (isJoker(c)) {
-    return `<div class="card joker ${cls}" ${attrs}><span class="cr">★</span><span class="cc">★</span>${
-      rep ? `<span class="rep">${RANK_LABEL[rep]}</span>` : ''}</div>`;
-  }
-  const red = c.suit === 'H' || c.suit === 'D';
-  return `<div class="card ${red ? 'red' : 'black'} ${cls}" ${attrs}><span class="cr">${RANK_LABEL[c.rank]}</span><span class="cs">${
-    SUIT_SYMBOL[c.suit]}</span><span class="cc">${SUIT_SYMBOL[c.suit]}</span></div>`;
+  const compact = /\b(sm|xs)\b/.test(cls);
+  const repTag = rep && isJoker(c) ? `<span class="rep">${RANK_LABEL[rep]}${repSuit ? suitIcon(repSuit) : ''}</span>` : '';
+  return `<div class="card ${isJoker(c) ? 'joker' : ''} ${cls}" ${attrs}${style ? ` style="${style}"` : ''}>${cardFaceSVG(c, compact)}${repTag}</div>`;
 }
 
-const backHTML = (cls = '') => `<div class="card back ${cls}"></div>`;
+const backHTML = (cls = '', alt = false) => `<div class="card back ${cls}">${cardBackSVG(alt)}</div>`;
 
 const SUIT_ORDER = { S: 0, H: 1, C: 2, D: 3 };
 function sortCards(cards, mode) {
@@ -117,17 +122,26 @@ function restoreScroll(keep) {
 
 function renderMenu() {
   const saved = loadSavedGame();
+  const fan = [
+    { id: 'm1', rank: 1, suit: 'S' }, { id: 'm2', rank: 13, suit: 'H' }, { id: 'm3', rank: 0, suit: null },
+    { id: 'm4', rank: 12, suit: 'D' }, { id: 'm5', rank: 11, suit: 'C' },
+  ];
+  const item = (a, ico, title, sub = '', cls = '', extra = '') => `<button class="menu-item ${cls}" data-a="${a}" ${extra}>
+      <span class="mi-ico">${icon(ico)}</span><span class="mi-text"><b>${title}</b>${sub ? `<small>${sub}</small>` : ''}</span></button>`;
   return `
   <div class="screen menu">
-    <div class="logo"><span class="s1">♠</span><span class="s2">♥</span> Continental <span class="s2">♦</span><span class="s1">♣</span></div>
-    <p class="subtitle">El clásico juego de cartas de tríos y escaleras</p>
+    <div class="hero">
+      <div class="fan">${fan.map((c, i) => cardHTML(c, { style: `--i:${i - 2}` })).join('')}</div>
+      <h1 class="logo">Continental</h1>
+      <div class="tagline"><span></span>tríos y escaleras<span></span></div>
+    </div>
     <div class="menu-buttons">
-      ${saved ? `<button class="btn primary" data-a="resume">Continuar partida<small>Ronda ${saved.round + 1} · ${saved.players.map((p) => esc(p.name)).join(', ')}</small></button>` : ''}
-      <button class="btn ${saved ? '' : 'primary'}" data-a="goSetup" data-mode="bots">Contra la máquina</button>
-      <button class="btn" data-a="goSetup" data-mode="local">Varios jugadores en este dispositivo</button>
-      <button class="btn" data-a="goHost">Crear sala online</button>
-      <button class="btn" data-a="goJoin">Unirse a una sala online</button>
-      <button class="btn ghost" data-a="goRules">Reglas</button>
+      ${saved ? item('resume', 'play', 'Continuar partida', `Ronda ${saved.round + 1} de 7 · ${saved.players.map((p) => esc(p.name)).join(', ')}`, 'primary') : ''}
+      ${item('goSetup', 'robot', 'Contra la máquina', 'De 1 a 7 rivales', saved ? '' : 'primary', 'data-mode="bots"')}
+      ${item('goSetup', 'users', 'En este dispositivo', 'Pasaos el móvil por turnos', '', 'data-mode="local"')}
+      ${item('goHost', 'wifi', 'Crear sala online', 'Invita con un código')}
+      ${item('goJoin', 'login', 'Unirse a una sala', 'Entra con el código de un amigo')}
+      ${item('goRules', 'book', 'Reglas', '', 'ghost')}
     </div>
   </div>`;
 }
@@ -146,13 +160,22 @@ function newSetup(mode) {
 }
 
 function optionsHTML(st) {
+  const seg = (field, opts, cur) => `<div class="seg">${opts.map(([v, l]) => `<button class="seg-btn ${cur === v ? 'on' : ''}" data-a="setOpt" data-f="${field}" data-v="${v}">${l}</button>`).join('')}</div>`;
   return `
-    <label class="field">Compras por ronda
-      <select data-f="maxBuys">${[0, 1, 2, 3, 4, 5, 99].map((n) => `<option value="${n}" ${st.maxBuys === n ? 'selected' : ''}>${n === 99 ? 'Sin límite' : n}</option>`).join('')}</select>
-    </label>
-    <label class="field">Velocidad de la máquina
-      <select data-f="speed">${[[1.6, 'Lenta'], [1, 'Normal'], [0.5, 'Rápida']].map(([v, l]) => `<option value="${v}" ${st.speed === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
-    </label>`;
+    <div class="field"><span class="field-label">Compras por ronda</span>
+      ${seg('maxBuys', [[0, '0'], [1, '1'], [2, '2'], [3, '3'], [5, '5'], [99, '∞']], st.maxBuys)}</div>
+    <div class="field"><span class="field-label">Velocidad de la máquina</span>
+      ${seg('speed', [[1.6, 'Lenta'], [1, 'Normal'], [0.5, 'Rápida']], st.speed)}</div>`;
+}
+
+function screenHead(title, backAction = 'toMenu') {
+  return `<header class="screen-head"><button class="icon-btn" data-a="${backAction}" aria-label="Volver">${icon('back')}</button><h2>${title}</h2></header>`;
+}
+
+function seatRowStatic(s, i, extra = '') {
+  const label = s.kind === 'bot' ? 'Máquina' : s.kind === 'human' ? 'Anfitrión' : 'Conectado';
+  return `<div class="seat-row">${avatarHTML(s.name, i, s.kind === 'human' ? 'human' : s.kind)}
+    <span class="seat-name">${esc(s.name)}<small>${label}</small></span>${extra}</div>`;
 }
 
 function renderSetup() {
@@ -160,32 +183,31 @@ function renderSetup() {
   let body = '';
   if (st.mode === 'bots') {
     body = `
-      <label class="field">Tu nombre <input data-f="name" maxlength="16" value="${esc(st.name)}"></label>
-      <label class="field">Rivales (máquina)
-        <select data-f="opponents" data-rerender="1">${[1, 2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}" ${st.opponents === n ? 'selected' : ''}>${n}</option>`).join('')}</select>
-      </label>`;
+      <label class="field"><span class="field-label">Tu nombre</span><input data-f="name" maxlength="16" value="${esc(st.name)}"></label>
+      <div class="field"><span class="field-label">Rivales</span>
+        <div class="seg">${[1, 2, 3, 4, 5, 6, 7].map((n) => `<button class="seg-btn ${st.opponents === n ? 'on' : ''}" data-a="setOpt" data-f="opponents" data-v="${n}">${n}</button>`).join('')}</div>
+      </div>
+      <div class="opponents-preview">${Array.from({ length: st.opponents }, (_, i) => avatarHTML(BOT_NAMES[i], i + 1, 'bot', true, 'sm')).join('')}</div>`;
   } else {
     body = `<div class="seat-list">${st.seats.map((s, i) => `
       <div class="seat-row">
+        ${avatarHTML(s.name, i, s.kind)}
         <input data-f="seatName" data-i="${i}" maxlength="16" value="${esc(s.name)}">
-        <select data-f="seatKind" data-i="${i}">
-          <option value="human" ${s.kind === 'human' ? 'selected' : ''}>Persona</option>
-          <option value="bot" ${s.kind === 'bot' ? 'selected' : ''}>Máquina</option>
-        </select>
-        <button class="btn small ghost" data-a="removeSeat" data-i="${i}" ${st.seats.length <= MIN_PLAYERS ? 'disabled' : ''}>✕</button>
+        <div class="seg small">
+          <button class="seg-btn ${s.kind === 'human' ? 'on' : ''}" data-a="seatKind" data-i="${i}" data-v="human" aria-label="Persona">${icon('user')}</button>
+          <button class="seg-btn ${s.kind === 'bot' ? 'on' : ''}" data-a="seatKind" data-i="${i}" data-v="bot" aria-label="Máquina">${icon('robot')}</button>
+        </div>
+        <button class="icon-btn subtle" data-a="removeSeat" data-i="${i}" ${st.seats.length <= MIN_PLAYERS ? 'disabled' : ''} aria-label="Quitar">${icon('x')}</button>
       </div>`).join('')}</div>
-      <button class="btn small" data-a="addSeat" ${st.seats.length >= MAX_PLAYERS ? 'disabled' : ''}>+ Añadir jugador</button>
-      <p class="hint">Las personas se pasan el dispositivo en su turno; las cartas se ocultan entre turnos.</p>`;
+      <button class="btn ghost small add-btn" data-a="addSeat" ${st.seats.length >= MAX_PLAYERS ? 'disabled' : ''}>${icon('plus')} Añadir jugador</button>
+      <p class="hint">Las personas se pasan el dispositivo en su turno y las cartas se ocultan entre turnos.</p>`;
   }
   return `
   <div class="screen setup">
-    <h2>${st.mode === 'bots' ? 'Contra la máquina' : 'Partida en este dispositivo'}</h2>
-    ${body}
-    ${optionsHTML(st)}
-    <div class="row">
-      <button class="btn ghost" data-a="toMenu">Volver</button>
-      <button class="btn primary" data-a="startLocal">Empezar</button>
-    </div>
+    ${screenHead(st.mode === 'bots' ? 'Contra la máquina' : 'En este dispositivo')}
+    <div class="panel">${body}</div>
+    <div class="panel">${optionsHTML(st)}</div>
+    <button class="btn primary big" data-a="startLocal">${icon('play')} Empezar partida</button>
   </div>`;
 }
 
@@ -193,15 +215,14 @@ function renderJoin() {
   const cl = ui.clientLobby || {};
   return `
   <div class="screen setup">
-    <h2>Unirse a una sala</h2>
-    <label class="field">Tu nombre <input id="joinName" maxlength="16" value="${esc(savedName())}"></label>
-    <label class="field">Código de la sala <input id="joinCode" maxlength="5" autocapitalize="characters" value="${esc(cl.code || '')}" class="code-input"></label>
-    ${cl.error ? `<p class="error">${esc(cl.error)}</p>` : ''}
-    ${peerAvailable() ? '' : '<p class="error">No se ha podido cargar el módulo de red.</p>'}
-    <div class="row">
-      <button class="btn ghost" data-a="toMenu">Volver</button>
-      <button class="btn primary" data-a="join">Entrar</button>
+    ${screenHead('Unirse a una sala')}
+    <div class="panel">
+      <label class="field"><span class="field-label">Tu nombre</span><input id="joinName" maxlength="16" value="${esc(savedName())}"></label>
+      <label class="field"><span class="field-label">Código de la sala</span><input id="joinCode" maxlength="5" autocapitalize="characters" autocomplete="off" value="${esc(cl.code || '')}" class="code-input" placeholder="ABCDE"></label>
+      ${cl.error ? `<p class="error">${esc(cl.error)}</p>` : ''}
+      ${peerAvailable() ? '' : '<p class="error">No se ha podido cargar el módulo de red.</p>'}
     </div>
+    <button class="btn primary big" data-a="join">${icon('login')} Entrar</button>
   </div>`;
 }
 
@@ -209,21 +230,21 @@ function renderHostLobby() {
   const lb = ui.lobby;
   return `
   <div class="screen setup">
-    <h2>Sala online</h2>
-    ${lb.code ? `<div class="room-code">${esc(lb.code)}</div><p class="hint">Comparte este código con los demás jugadores.</p>` : `<p class="hint">${esc(lb.status || 'Creando sala…')}</p>`}
-    ${lb.error ? `<p class="error">${esc(lb.error)}</p>` : ''}
-    <label class="field">Tu nombre <input data-f="hostName" maxlength="16" value="${esc(lb.seats[0].name)}"></label>
-    <div class="seat-list">${lb.seats.map((s, i) => `
-      <div class="seat-row">
-        <span class="seat-name">${s.kind === 'bot' ? '🤖 ' : s.kind === 'human' ? '⭐ ' : '📱 '}${esc(s.name)}</span>
-        ${i > 0 ? `<button class="btn small ghost" data-a="lobbyRemove" data-i="${i}">✕</button>` : ''}
-      </div>`).join('')}</div>
-    <button class="btn small" data-a="lobbyAddBot" ${lb.seats.length >= MAX_PLAYERS ? 'disabled' : ''}>+ Añadir máquina</button>
-    ${optionsHTML(lb)}
-    <div class="row">
-      <button class="btn ghost" data-a="leaveLobby">Cerrar sala</button>
-      <button class="btn primary" data-a="startOnline" ${lb.seats.length < MIN_PLAYERS || !lb.code ? 'disabled' : ''}>Empezar</button>
+    ${screenHead('Sala online', 'leaveLobby')}
+    <div class="panel center">
+      ${lb.code ? `<div class="field-label">Código de la sala</div><div class="room-code">${[...lb.code].map((ch) => `<span>${esc(ch)}</span>`).join('')}</div><p class="hint">Compártelo con los demás jugadores para que se unan.</p>`
+    : `<div class="spinner"></div><p class="hint">${esc(lb.status || 'Creando sala…')}</p>`}
+      ${lb.error ? `<p class="error">${esc(lb.error)}</p>` : ''}
     </div>
+    <div class="panel">
+      <label class="field"><span class="field-label">Tu nombre</span><input data-f="hostName" maxlength="16" value="${esc(lb.seats[0].name)}"></label>
+      <div class="field-label">Jugadores (${lb.seats.length}/${MAX_PLAYERS})</div>
+      <div class="seat-list">${lb.seats.map((s, i) => seatRowStatic(s, i,
+    i > 0 ? `<button class="icon-btn subtle" data-a="lobbyRemove" data-i="${i}" aria-label="Quitar">${icon('x')}</button>` : '')).join('')}</div>
+      <button class="btn ghost small add-btn" data-a="lobbyAddBot" ${lb.seats.length >= MAX_PLAYERS ? 'disabled' : ''}>${icon('plus')} Añadir máquina</button>
+    </div>
+    <div class="panel">${optionsHTML(lb)}</div>
+    <button class="btn primary big" data-a="startOnline" ${lb.seats.length < MIN_PLAYERS || !lb.code ? 'disabled' : ''}>${icon('play')} Empezar partida</button>
   </div>`;
 }
 
@@ -231,18 +252,18 @@ function renderClientLobby() {
   const cl = ui.clientLobby;
   return `
   <div class="screen setup">
-    <h2>Sala ${esc(cl.code)}</h2>
-    <p class="hint">${esc(cl.status || 'Conectando…')}</p>
-    ${cl.error ? `<p class="error">${esc(cl.error)}</p>` : ''}
-    <div class="seat-list">${(cl.seats || []).map((s) => `
-      <div class="seat-row"><span class="seat-name">${s.kind === 'bot' ? '🤖 ' : s.kind === 'human' ? '⭐ ' : '📱 '}${esc(s.name)}</span></div>`).join('')}</div>
-    <div class="row"><button class="btn ghost" data-a="leaveClient">Salir</button></div>
+    ${screenHead(`Sala ${esc(cl.code)}`, 'leaveClient')}
+    <div class="panel center">
+      ${cl.seats?.length ? '' : '<div class="spinner"></div>'}
+      <p class="hint">${esc(cl.status || 'Conectando…')}</p>
+      ${cl.error ? `<p class="error">${esc(cl.error)}</p>` : ''}
+    </div>
+    ${cl.seats?.length ? `<div class="panel"><div class="field-label">Jugadores</div><div class="seat-list">${cl.seats.map((s, i) => seatRowStatic(s, i)).join('')}</div></div>` : ''}
   </div>`;
 }
 
 function renderRulesScreen() {
-  return `<div class="screen rules"><h2>Reglas del Continental</h2>${RULES_TEXT}
-    <div class="row"><button class="btn primary" data-a="toMenu">Volver</button></div></div>`;
+  return `<div class="screen rules">${screenHead('Reglas del Continental')}<div class="panel prose">${RULES_TEXT}</div></div>`;
 }
 
 // ---------- partida ----------
@@ -292,6 +313,7 @@ function syncHand(v) {
   const prevSet = new Set(prev);
   const fresh = hand.filter((c) => !prevSet.has(c.id)).map((c) => c.id);
   ui.newIds = prev.length && fresh.length < hand.length ? new Set(fresh) : new Set();
+  ui.dealt = !prev.length && hand.length > 0; // mano recién repartida: animación de reparto
   let order = prev.filter((id) => ids.has(id)).concat(fresh);
   if (ui.sortMode !== 'manual') {
     const byId = new Map(hand.map((c) => [c.id, c]));
@@ -335,63 +357,123 @@ function statusText(v) {
   const cur = v.players[v.current];
   if (v.phase === 'roundEnd' || v.phase === 'gameEnd') return 'Fin de la ronda';
   if (v.current === me) {
-    if (v.phase === 'draw') return 'Tu turno: roba del mazo o coge el descarte';
-    if (!v.players[me].down) return `Forma ${contractLabel(v.round)} y bájate, o descarta una carta`;
-    return 'Añade cartas a las combinaciones (toca una) o descarta';
+    if (v.phase === 'draw') return 'Tu turno · roba del mazo o coge el descarte';
+    if (!v.players[me].down) return `Forma ${contractLabel(v.round)} y bájate, o descarta`;
+    return 'Toca una combinación para añadir cartas, o descarta';
   }
-  let t = `Turno de ${esc(cur.name)}`;
+  let t = `Turno de <b>${esc(cur.name)}</b>`;
   if (v.phase === 'play' && v.buyable) t += ' · el descarte se puede comprar';
   return t;
 }
 
-function playerChip(v, p, i) {
-  const classes = ['chip'];
-  if (i === v.current) classes.push('turn');
+function seatHTML(v, p, i) {
+  const classes = ['seat'];
+  if (i === v.current && (v.phase === 'draw' || v.phase === 'play')) classes.push('turn');
   if (i === ui.viewer) classes.push('me');
   if (!p.connected) classes.push('offline');
-  const icon = p.kind === 'bot' ? '🤖' : p.kind === 'remote' ? (p.connected ? '📱' : '📵') : '🙂';
   return `<div class="${classes.join(' ')}">
-    <div class="chip-name">${icon} ${esc(p.name)}${i === v.dealer ? ' <span class="dealer" title="Reparte">D</span>' : ''}</div>
-    <div class="chip-info"><span class="mini-back"></span>${p.handCount} · ${p.score} pts${p.down ? ' · <b class="down">bajado</b>' : ''}${p.buys ? ` · 🛒${p.buys}` : ''}</div>
+    ${avatarHTML(p.name, i, p.kind, p.connected)}
+    <div class="seat-body">
+      <div class="seat-top"><span class="seat-nm">${esc(p.name)}</span>${i === v.dealer ? '<span class="dealer" title="Reparte">D</span>' : ''}</div>
+      <div class="seat-meta">
+        <span class="meta-cards" title="Cartas en la mano"><i class="mini-card"></i>${p.handCount}</span>
+        <span class="meta-pts" title="Puntos">${p.score}<small>pts</small></span>
+        ${p.down ? `<span class="down-badge" title="Bajado">${icon('check')}</span>` : ''}
+        ${p.buys ? `<span class="buy-badge" title="Compras">${icon('cart')}${p.buys}</span>` : ''}
+      </div>
+    </div>
   </div>`;
 }
 
-function meldHTML(m, clickable) {
+function meldHTML(m, clickable, anim) {
   const label = m.type === 'trio' ? 'Trío' : 'Escalera';
-  return `<div class="meld ${clickable ? 'clickable' : ''}" data-a="meld" data-id="${m.id}" title="${label}">
-    ${m.slots.map((s) => cardHTML(s.card, { cls: 'sm', rep: isJoker(s.card) ? s.rep : null })).join('')}
+  return `<div class="meld ${clickable ? 'clickable' : ''} ${anim}" data-a="meld" data-id="${m.id}" title="${label}">
+    ${m.slots.map((sl) => cardHTML(sl.card, { cls: 'sm', rep: isJoker(sl.card) ? sl.rep : null, repSuit: m.suit })).join('')}
+    ${clickable ? `<span class="meld-plus">${icon('plus')}</span>` : ''}
   </div>`;
 }
 
-function renderGame() {
-  const v = currentView();
-  if (!v) return '<div class="screen"><p>Cargando…</p></div>';
-  syncHand(v);
+// Estado derivado común a la mesa y a la barra de acciones.
+function tableState(v) {
   const me = ui.viewer;
   const myP = v.players[me];
   const hot = isHotseat();
   const playing = v.phase === 'draw' || v.phase === 'play';
   const myTurn = playing && v.current === me;
   const handVisible = !!myP && (!hot || (ui.revealed && (v.current === me || !playing)));
+  return { me, myP, hot, playing, myTurn, handVisible };
+}
+
+function gameActionsHTML(v) {
+  const { myP, myTurn, handVisible } = tableState(v);
   const r = ROUNDS[v.round];
+  const sel = ui.selected.size;
+  const btn = (a, ico, label, cls = '', disabled = false) => `<button class="act-btn ${cls}" data-a="${a}" ${disabled ? 'disabled' : ''}>${icon(ico)}<span>${label}</span></button>`;
+  if (!myTurn || !handVisible) return '';
+  if (v.phase === 'draw') {
+    return btn('drawStock', 'deck', 'Robar del mazo', 'primary') + btn('drawDiscard', 'hand', 'Coger descarte', '', !v.discardTop);
+  }
+  let out = '';
+  if (!myP.down) {
+    out += btn('group', 'layers', 'Agrupar', '', sel < 3);
+    out += btn('auto', 'wand', 'Auto');
+    if (ui.staged.length) out += btn('clearStage', 'undo', 'Deshacer');
+    out += btn('meldDown', 'down', 'Bajarse', 'primary', ui.staged.length !== r.trios + r.escaleras);
+  }
+  out += btn('discard', 'discard', 'Descartar', 'danger', sel !== 1);
+  return out;
+}
 
-  // Jugadores
-  const chips = v.players.map((p, i) => playerChip(v, p, i)).join('');
+// Tamaño de carta y separación para que la mano quepa en la pantalla.
+function handMetrics(n) {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const landscape = vw > vh && vh < 540;
+  const cw = landscape ? Math.max(40, Math.min(60, vh * 0.13)) : Math.max(50, Math.min(86, vw * 0.155));
+  // Se reserva margen para lo que se abre el abanico por los lados.
+  const avail = Math.min(vw, 980) - 28 - cw * 0.45;
+  const step = n > 1 ? Math.max(cw * 0.34, Math.min(cw * 0.7, (avail - cw) / (n - 1))) : cw;
+  return `--cw:${cw.toFixed(1)}px;--step:${step.toFixed(1)}px`;
+}
 
-  // Combinaciones agrupadas por dueño
+function fanStyle(i, n) {
+  const d = i - (n - 1) / 2;
+  const half = Math.max((n - 1) / 2, 1);
+  const rot = d * Math.min(2.2, 7 / half);
+  const dy = (d * d) * (12 / (half * half));
+  return `--rot:${rot.toFixed(2)}deg;--dy:${dy.toFixed(1)}px;--i:${i}`;
+}
+
+function renderGame() {
+  const v = currentView();
+  if (!v) return '<div class="screen center"><div class="spinner"></div></div>';
+  syncHand(v);
+  const { me, myP, hot, playing, myTurn, handVisible } = tableState(v);
+
+  const seats = v.players.map((p, i) => seatHTML(v, p, i)).join('');
+
+  // Combinaciones agrupadas por dueño (con animación para las nuevas o ampliadas)
   const canAdd = myTurn && v.phase === 'play' && myP?.down && handVisible;
+  const nextMelds = new Map();
   const owners = [...new Set(v.melds.map((m) => m.owner))];
   const meldsHTML = owners.length
-    ? owners.map((o) => `<div class="meld-group"><div class="meld-owner">${esc(v.players[o].name)}</div><div class="meld-list">${
-      v.melds.filter((m) => m.owner === o).map((m) => meldHTML(m, canAdd)).join('')}</div></div>`).join('')
-    : `<div class="empty-table">Contrato: <b>${contractLabel(v.round)}</b><br><small>Nadie se ha bajado todavía</small></div>`;
+    ? owners.map((o) => `<div class="meld-group" style="--av:${avatarColor(o)}">
+        <div class="meld-owner"><i></i>${esc(v.players[o].name)}</div>
+        <div class="meld-list">${v.melds.filter((m) => m.owner === o).map((m) => {
+    const before = ui.prevMelds.get(m.id);
+    nextMelds.set(m.id, m.slots.length);
+    const anim = before === undefined ? 'fresh' : before < m.slots.length ? 'grow' : '';
+    return meldHTML(m, canAdd, anim);
+  }).join('')}</div></div>`).join('')
+    : `<div class="empty-table"><div class="et-label">Contrato de la ronda</div><div class="et-contract">${contractLabel(v.round)}</div><div class="et-sub">Nadie se ha bajado todavía</div></div>`;
+  ui.prevMelds = nextMelds;
 
   // Compras
   let buyHTML = '';
   if (playing && v.buyable && v.discardTop) {
     const buyers = (ui.session.localHumans || []).filter((p) => canBuyView(v, p));
     if (buyers.length) {
-      buyHTML = `<div class="buybar">${buyers.map((p) => `<button class="btn buy" data-a="buy" data-p="${p}">🛒 Comprar ${cardLabel(v.discardTop)}${hot ? ` (${esc(v.players[p].name)})` : ''}</button>`).join('')}</div>`;
+      buyHTML = `<div class="buybar">${buyers.map((p) => `<button class="buy-btn" data-a="buy" data-p="${p}">${icon('cart')}<span>Comprar ${cardTag(v.discardTop)}${hot ? ` <small>(${esc(v.players[p].name)})</small>` : ''}</span></button>`).join('')}</div>`;
     }
   }
 
@@ -402,71 +484,64 @@ function renderGame() {
     stagedHTML = `<div class="staged">${ui.staged.map((g, i) => {
       const cards = g.map((id) => handById.get(id)).filter(Boolean);
       const m = buildMeld(cards);
-      const label = m ? (m.type === 'trio' ? 'Trío ✓' : 'Escalera ✓') : 'No válido ✗';
+      const label = m ? `${icon('check')}${m.type === 'trio' ? 'Trío' : 'Escalera'}` : `${icon('x')}No válido`;
       return `<div class="staged-group ${m ? 'ok' : 'bad'}" data-a="unstage" data-i="${i}">
         <div class="staged-label">${label}</div>
-        <div class="meld">${(m ? m.slots.map((sl) => cardHTML(sl.card, { cls: 'sm', rep: isJoker(sl.card) ? sl.rep : null })) : cards.map((c) => cardHTML(c, { cls: 'sm' }))).join('')}</div>
+        <div class="meld">${(m ? m.slots.map((sl) => cardHTML(sl.card, { cls: 'sm', rep: isJoker(sl.card) ? sl.rep : null, repSuit: m.suit })) : cards.map((c) => cardHTML(c, { cls: 'sm' }))).join('')}</div>
       </div>`;
-    }).join('')}</div>`;
+    }).join('')}<div class="staged-hint">Toca un grupo para deshacerlo</div></div>`;
   }
 
-  // Botones
-  const sel = ui.selected.size;
-  let buttons = '';
-  if (myTurn && handVisible) {
-    if (v.phase === 'draw') {
-      buttons += `<button class="btn" data-a="drawStock">Robar del mazo</button>`;
-      buttons += `<button class="btn" data-a="drawDiscard" ${v.discardTop ? '' : 'disabled'}>Coger descarte</button>`;
-    } else {
-      if (!myP.down) {
-        buttons += `<button class="btn small" data-a="group" ${sel >= 3 ? '' : 'disabled'}>Agrupar</button>`;
-        buttons += `<button class="btn small" data-a="auto">Auto</button>`;
-        if (ui.staged.length) buttons += `<button class="btn small ghost" data-a="clearStage">Deshacer</button>`;
-        buttons += `<button class="btn small primary" data-a="meldDown" ${ui.staged.length === r.trios + r.escaleras ? '' : 'disabled'}>Bajarse</button>`;
-      }
-      buttons += `<button class="btn small danger" data-a="discard" ${sel === 1 ? '' : 'disabled'}>Descartar</button>`;
-    }
-  }
-  const sortBtns = `<button class="btn tiny ${ui.sortMode === 'suit' ? 'on' : ''}" data-a="sort" data-mode="suit">♠♥</button><button class="btn tiny ${ui.sortMode === 'rank' ? 'on' : ''}" data-a="sort" data-mode="rank">A23</button>`;
-
-  // Mano
+  // Mano en abanico
   const stagedIds = new Set(ui.staged.flat());
-  const order = ui.handOrders[me] || [];
+  const order = (ui.handOrders[me] || []).filter((id) => !stagedIds.has(id) && handById.has(id));
   let handHTML = '';
   if (myP && handVisible) {
-    handHTML = order.filter((id) => !stagedIds.has(id)).map((id) => {
-      const c = handById.get(id);
-      if (!c) return '';
-      const cls = ['hc', ui.selected.has(id) ? 'sel' : '', ui.newIds.has(id) ? 'new' : ''].join(' ');
-      return cardHTML(c, { cls, attrs: `data-a="sel" data-id="${id}"` });
+    handHTML = order.map((id, i) => {
+      const cls = ['hc', ui.selected.has(id) ? 'sel' : '', ui.newIds.has(id) ? 'new' : '', ui.dealt ? 'deal' : ''].join(' ');
+      return cardHTML(handById.get(id), { cls, attrs: `data-a="sel" data-id="${id}"`, style: fanStyle(i, order.length) });
     }).join('');
   } else if (myP) {
-    handHTML = Array.from({ length: Math.min(myP.handCount, 14) }, () => backHTML('hc')).join('');
+    const n = Math.min(myP.handCount, 14);
+    handHTML = Array.from({ length: n }, (_, i) => `<div class="card back hc" style="${fanStyle(i, n)}">${cardBackSVG()}</div>`).join('');
   }
 
   const lastLog = v.log.length ? v.log[v.log.length - 1].text : '';
-  const discardCls = v.phase === 'play' && v.buyable ? 'buyable' : '';
   const canDraw = myTurn && v.phase === 'draw' && handVisible;
+  const buyable = v.phase === 'play' && v.buyable;
+  const top = v.discardTop;
+  const dropCls = top && top.id !== ui.prevDiscardId ? 'drop' : '';
+  ui.prevDiscardId = top?.id ?? null;
+  const dots = ROUNDS.map((_, i) => `<i class="${i < v.round ? 'done' : i === v.round ? 'now' : ''}"></i>`).join('');
+  const sortBtns = `<div class="seg tiny">
+      <button class="seg-btn ${ui.sortMode === 'suit' ? 'on' : ''}" data-a="sort" data-mode="suit" aria-label="Ordenar por palo">${suitIcon('S')}${suitIcon('H')}</button>
+      <button class="seg-btn ${ui.sortMode === 'rank' ? 'on' : ''}" data-a="sort" data-mode="rank" aria-label="Ordenar por valor">${icon('sortRank')}</button>
+    </div>`;
 
   return `
   <div class="game">
     <header class="topbar">
-      <button class="btn tiny ghost" data-a="openMenu">☰</button>
-      <div class="round-info">Ronda ${v.round + 1}/${ROUNDS.length} · <b>${contractLabel(v.round)}</b></div>
-      ${handVisible ? sortBtns : ''}
-      <button class="btn tiny ghost" data-a="openScores">🏆</button>
+      <button class="icon-btn" data-a="openMenu" aria-label="Menú">${icon('menu')}</button>
+      <div class="round-pill">
+        <div class="round-dots">${dots}</div>
+        <div class="round-title">Ronda ${v.round + 1} · <b>${contractLabel(v.round)}</b></div>
+      </div>
+      <button class="icon-btn" data-a="openScores" aria-label="Puntuaciones">${icon('trophy')}</button>
     </header>
-    <div class="players">${chips}</div>
+    <div class="seats">${seats}</div>
     <div class="table-center">
       <div class="piles">
-        <div class="pile ${canDraw ? 'clickable' : ''}" data-a="${canDraw ? 'drawStock' : ''}">
-          ${v.stockCount ? backHTML() : cardHTML(null)}<div class="pile-label">Mazo ${v.stockCount}</div>
+        <div class="pile stock ${canDraw ? 'clickable' : ''}" data-a="${canDraw ? 'drawStock' : ''}">
+          <div class="stack ${v.stockCount ? '' : 'empty-stack'}">${v.stockCount ? backHTML() : cardHTML(null)}<span class="count">${v.stockCount}</span></div>
+          <div class="pile-label">Mazo</div>
         </div>
-        <div class="pile ${discardCls} ${canDraw && v.discardTop ? 'clickable' : ''}" data-a="${canDraw ? 'drawDiscard' : ''}">
-          ${cardHTML(v.discardTop)}<div class="pile-label">${v.phase === 'play' && v.buyable ? 'Se compra' : 'Descarte'}</div>
+        <div class="pile discard ${buyable ? 'buyable' : ''} ${canDraw && top ? 'clickable' : ''}" data-a="${canDraw ? 'drawDiscard' : ''}">
+          <div class="discard-slot">${top ? cardHTML(top, { cls: dropCls, style: `--tilt:${tilt(top.id, 5)}deg` }) : cardHTML(null)}</div>
+          <div class="pile-label">${buyable ? 'Se puede comprar' : 'Descarte'}</div>
         </div>
-        <div class="pile small-pile">
-          ${v.penaltyCount ? backHTML('penalty') : cardHTML(null)}<div class="pile-label">Castigo ${v.penaltyCount}</div>
+        <div class="pile penalty">
+          <div class="stack">${v.penaltyCount ? backHTML('', true) : cardHTML(null)}<span class="count">${v.penaltyCount}</span></div>
+          <div class="pile-label">Castigo</div>
         </div>
       </div>
       <div class="status ${myTurn ? 'mine' : ''}">${statusText(v)}</div>
@@ -475,8 +550,11 @@ function renderGame() {
     <div class="melds">${meldsHTML}</div>
     ${buyHTML}
     ${stagedHTML}
-    <div class="actions">${buttons}</div>
-    <div class="hand ${handVisible ? '' : 'hidden-hand'}">${handHTML || '<span class="hint">Sin cartas</span>'}</div>
+    <div class="actions">${gameActionsHTML(v)}</div>
+    <div class="hand-tray" style="${handMetrics(handVisible ? order.length : Math.min(myP?.handCount || 0, 14))}">
+      ${handVisible ? `<div class="hand-tools"><span class="hand-count">${myP.hand.length} cartas</span>${sortBtns}</div>` : ''}
+      <div class="hand ${handVisible ? '' : 'hidden-hand'}">${handHTML || '<span class="hint">Sin cartas</span>'}</div>
+    </div>
     ${renderGameOverlay(v)}
   </div>`;
 }
@@ -484,50 +562,53 @@ function renderGame() {
 function renderGameOverlay(v) {
   const hot = isHotseat();
   const playing = v.phase === 'draw' || v.phase === 'play';
+  const closeBtn = `<button class="btn primary" data-a="closeOverlay">Cerrar</button>`;
   if (ui.disconnected) {
-    return overlay('Conexión perdida', `<p>Se ha perdido la conexión con el anfitrión.</p>`,
-      `<button class="btn" data-a="leaveClient">Salir</button><button class="btn primary" data-a="reconnect">Reconectar</button>`);
+    return overlay('Conexión perdida', `<p class="center-text">Se ha perdido la conexión con el anfitrión.</p>`,
+      `<button class="btn ghost" data-a="leaveClient">Salir</button><button class="btn primary" data-a="reconnect">Reconectar</button>`, 'phoneOff');
   }
   if (ui.overlay?.type === 'menu') {
+    const item = (a, ico, label, cls = '') => `<button class="menu-item ${cls}" data-a="${a}"><span class="mi-ico">${icon(ico)}</span><span class="mi-text"><b>${label}</b></span></button>`;
     return overlay('Menú', `<div class="menu-buttons">
-      <button class="btn" data-a="openScores">Puntuaciones</button>
-      <button class="btn" data-a="openLog">Historial</button>
-      <button class="btn" data-a="openRules">Reglas</button>
-      <button class="btn danger" data-a="quit">Salir de la partida</button></div>`,
-    `<button class="btn primary" data-a="closeOverlay">Seguir jugando</button>`);
+      ${item('openScores', 'trophy', 'Puntuaciones')}
+      ${item('openLog', 'clock', 'Historial')}
+      ${item('openRules', 'book', 'Reglas')}
+      ${item('quit', 'exit', 'Salir de la partida', 'danger')}</div>`,
+    `<button class="btn primary" data-a="closeOverlay">${icon('play')} Seguir jugando</button>`, 'menu');
   }
-  if (ui.overlay?.type === 'scores') return overlay('Puntuaciones', scoresTable(v), `<button class="btn primary" data-a="closeOverlay">Cerrar</button>`);
+  if (ui.overlay?.type === 'scores') return overlay('Puntuaciones', scoresTable(v), closeBtn, 'trophy');
   if (ui.overlay?.type === 'log') {
-    return overlay('Historial', `<ul class="log">${[...v.log].reverse().map((e) => `<li class="${e.kind}">${esc(e.text)}</li>`).join('')}</ul>`,
-      `<button class="btn primary" data-a="closeOverlay">Cerrar</button>`);
+    return overlay('Historial', `<ul class="log">${[...v.log].reverse().map((e) => `<li class="${e.kind}">${esc(e.text)}</li>`).join('')}</ul>`, closeBtn, 'clock');
   }
-  if (ui.overlay?.type === 'rules') return overlay('Reglas', RULES_TEXT, `<button class="btn primary" data-a="closeOverlay">Cerrar</button>`);
+  if (ui.overlay?.type === 'rules') return overlay('Reglas', `<div class="prose">${RULES_TEXT}</div>`, closeBtn, 'book');
   if (ui.overlay?.type === 'confirmQuit') {
     const msg = ui.session?.isHost && ui.session.net ? 'Se cerrará la sala para todos los jugadores.'
       : ui.session?.persist ? 'Podrás continuar la partida desde el menú.' : '¿Seguro que quieres salir?';
-    return overlay('Salir de la partida', `<p>${msg}</p>`,
-      `<button class="btn" data-a="closeOverlay">Cancelar</button><button class="btn danger" data-a="confirmQuit">Salir</button>`);
+    return overlay('Salir de la partida', `<p class="center-text">${msg}</p>`,
+      `<button class="btn ghost" data-a="closeOverlay">Cancelar</button><button class="btn danger" data-a="confirmQuit">Salir</button>`, 'exit');
   }
   if (ui.overlay?.type === 'jokerSide') {
     return overlay('¿Dónde pones el comodín?', '',
-      `<button class="btn" data-a="jokerSide" data-side="start">Al principio</button><button class="btn primary" data-a="jokerSide" data-side="end">Al final</button>`);
+      `<button class="btn ghost" data-a="jokerSide" data-side="start">Al principio</button><button class="btn primary" data-a="jokerSide" data-side="end">Al final</button>`);
   }
   if (v.phase === 'roundEnd' || v.phase === 'gameEnd') return roundEndOverlay(v);
   if (hot && playing && !ui.revealed && v.current === ui.viewer) {
+    const p = v.players[ui.viewer];
     return `<div class="overlay pass"><div class="pass-box">
+      ${avatarHTML(p.name, ui.viewer, 'human', true, 'xl')}
       <div class="pass-title">Turno de</div>
-      <div class="pass-name">${esc(v.players[ui.viewer].name)}</div>
+      <div class="pass-name">${esc(p.name)}</div>
       <p>Pásale el dispositivo. Los demás, ¡no miréis!</p>
-      <button class="btn primary big" data-a="reveal">Ver mis cartas</button>
+      <button class="btn primary big" data-a="reveal">${icon('eye')} Ver mis cartas</button>
     </div></div>`;
   }
   return '';
 }
 
-function overlay(title, body, footer) {
+function overlay(title, body, footer, ico = '') {
   return `<div class="overlay"><div class="overlay-box">
-    <div class="overlay-title">${title}</div>
-    <div class="overlay-body">${body}</div>
+    <div class="overlay-title">${ico ? icon(ico) : ''}<span>${title}</span></div>
+    ${body ? `<div class="overlay-body">${body}</div>` : ''}
     <div class="overlay-footer">${footer}</div>
   </div></div>`;
 }
@@ -535,9 +616,14 @@ function overlay(title, body, footer) {
 function scoresTable(v) {
   const rounds = Math.max(...v.players.map((p) => p.roundScores.length), 0);
   const order = v.players.map((_, i) => i);
-  return `<table class="scores"><tr><th></th>${order.map((i) => `<th>${esc(v.players[i].name)}</th>`).join('')}</tr>
-    ${Array.from({ length: rounds }, (_, r) => `<tr><td>R${r + 1}</td>${order.map((i) => `<td>${v.players[i].roundScores[r] ?? ''}</td>`).join('')}</tr>`).join('')}
-    <tr class="total"><td>Total</td>${order.map((i) => `<td>${v.players[i].score}</td>`).join('')}</tr></table>`;
+  const best = Math.min(...v.players.map((p) => p.score));
+  return `<div class="scores-wrap"><table class="scores">
+    <tr><th></th>${order.map((i) => `<th>${avatarHTML(v.players[i].name, i, v.players[i].kind, true, 'sm')}<div class="th-name">${esc(v.players[i].name)}</div></th>`).join('')}</tr>
+    ${Array.from({ length: rounds }, (_, r) => `<tr><td class="rlabel">R${r + 1}</td>${order.map((i) => {
+    const val = v.players[i].roundScores[r];
+    return `<td class="${val === 0 ? 'zero' : ''}">${val ?? ''}</td>`;
+  }).join('')}</tr>`).join('')}
+    <tr class="total"><td class="rlabel">Total</td>${order.map((i) => `<td class="${v.players[i].score === best && rounds ? 'leader' : ''}">${v.players[i].score}</td>`).join('')}</tr></table></div>`;
 }
 
 function roundEndOverlay(v) {
@@ -547,21 +633,25 @@ function roundEndOverlay(v) {
   const rows = order.map((i, pos) => {
     const p = v.players[i];
     const last = p.roundScores[p.roundScores.length - 1] ?? 0;
-    return `<div class="result-row ${i === winner ? 'winner' : ''}">
-      <div class="result-head"><span>${final ? `${pos + 1}º ` : ''}${esc(p.name)}${i === winner ? ' 🏁' : ''}</span>
-      <span>+${last} → <b>${p.score}</b></span></div>
-      <div class="result-hand">${(p.hand || []).map((c) => cardHTML(c, { cls: 'xs' })).join('')}</div>
+    return `<div class="result-row ${i === winner ? 'winner' : ''} ${final && pos === 0 ? 'champion' : ''}" style="--d:${pos * 60}ms">
+      <div class="result-head">
+        ${final ? `<span class="pos">${pos + 1}</span>` : ''}
+        ${avatarHTML(p.name, i, p.kind, p.connected, 'sm')}
+        <span class="r-name">${esc(p.name)}${i === winner ? `<span class="r-flag">${icon('flag')} cierra</span>` : ''}</span>
+        <span class="r-pts"><small>+${last}</small><b>${p.score}</b></span>
+      </div>
+      ${(p.hand || []).length ? `<div class="result-hand">${p.hand.map((c) => cardHTML(c, { cls: 'xs' })).join('')}</div>` : ''}
     </div>`;
   }).join('');
   const title = final
-    ? `🏆 ¡${esc(v.players[order[0]].name)} gana la partida!`
+    ? `¡${esc(v.players[order[0]].name)} gana la partida!`
     : winner >= 0 ? `${esc(v.players[winner].name)} cierra la ronda ${v.round + 1}` : `Fin de la ronda ${v.round + 1}`;
   const canNext = ui.session.isHost;
   const footer = final
-    ? `<button class="btn" data-a="openScores">Puntuaciones</button><button class="btn primary" data-a="confirmQuit">Volver al menú</button>`
-    : canNext ? `<button class="btn" data-a="openScores">Tabla</button><button class="btn primary" data-a="nextRound">Siguiente ronda: ${contractLabel(v.round + 1)}</button>`
-      : `<p class="hint">Esperando a que el anfitrión empiece la siguiente ronda…</p>`;
-  return overlay(title, `<div class="results">${rows}</div>`, footer);
+    ? `<button class="btn ghost" data-a="openScores">${icon('trophy')} Tabla</button><button class="btn primary" data-a="confirmQuit">Volver al menú</button>`
+    : canNext ? `<button class="btn ghost" data-a="openScores">${icon('trophy')} Tabla</button><button class="btn primary" data-a="nextRound">Ronda ${v.round + 2}: ${contractLabel(v.round + 1)}</button>`
+      : '<p class="hint">Esperando a que el anfitrión empiece la siguiente ronda…</p>';
+  return overlay(title, `<div class="results">${rows}</div>`, footer, final ? 'trophy' : 'flag');
 }
 
 // ---------- acciones de la interfaz ----------
@@ -797,6 +887,16 @@ function handleAction(a, el) {
     case 'goJoin': ui.clientLobby = { code: '', error: null }; ui.screen = 'join'; render(); break;
     case 'goRules': ui.screen = 'rules'; render(); break;
     case 'toMenu': ui.screen = 'menu'; render(); break;
+    case 'setOpt': {
+      const target = ui.screen === 'hostLobby' ? ui.lobby : ui.setup;
+      if (target) target[el.dataset.f] = Number(el.dataset.v);
+      render();
+      break;
+    }
+    case 'seatKind':
+      ui.setup.seats[Number(el.dataset.i)].kind = el.dataset.v;
+      render();
+      break;
     case 'addSeat':
       if (ui.setup.seats.length < MAX_PLAYERS) ui.setup.seats.push({ name: `Jugador ${ui.setup.seats.length + 1}`, kind: 'bot' });
       render();
@@ -857,10 +957,15 @@ function handleAction(a, el) {
       render();
       break;
     case 'sel': {
+      // Solo se actualiza la carta y la barra de acciones, para que la transición sea suave.
       const id = el.dataset.id;
       if (ui.selected.has(id)) ui.selected.delete(id);
       else ui.selected.add(id);
-      render();
+      el.classList.toggle('sel', ui.selected.has(id));
+      el.classList.remove('new');
+      const bar = $app.querySelector('.actions');
+      if (bar && v) bar.innerHTML = gameActionsHTML(v);
+      vibrate(10);
       break;
     }
     case 'drawStock': ui.selected.clear(); act({ type: 'draw', source: 'stock' }); break;
@@ -967,6 +1072,12 @@ function onBack() {
   window.Capacitor?.Plugins?.App?.exitApp?.();
 }
 window.Capacitor?.Plugins?.App?.addListener?.('backButton', onBack);
+
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (ui.screen === 'game') render(); }, 150);
+});
 
 render();
 

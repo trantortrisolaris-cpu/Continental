@@ -38,9 +38,10 @@ www/                 Aplicación web (HTML/CSS/JS sin bundler)
   js/ai.js           Jugador automático
   js/session.js      Sesión anfitrión (motor, máquinas, red) y sesión cliente
   js/net.js          Red P2P con WebRTC (PeerJS)
+  js/graphics.js     Cartas, reversos, iconos y avatares en SVG
   js/app.js          Interfaz
 tests/               Tests (node --test), incluidas partidas completas entre máquinas
-scripts/             build (copia PeerJS a www/lib) y servidor local
+scripts/             build (copia PeerJS y las tipografías a www/) y servidor local
 .github/workflows/   Compilación del APK con GitHub Actions
 ```
 
@@ -85,6 +86,10 @@ npm install
 npx cap add android   # solo la primera vez
 npm run android:apk   # android/app/build/outputs/apk/debug/app-debug.apk
 ```
+
+## Gráficos
+
+Las cartas se dibujan en SVG con diseño propio: palos vectoriales, figuras J/Q/K, comodín y reverso. No hay imágenes externas. Las tipografías [Playfair Display](https://fonts.google.com/specimen/Playfair+Display) e [Inter](https://rsms.me/inter/) (licencia SIL OFL) van incluidas en la app a través de `@fontsource`, así que funcionan sin conexión.
 
 ## Modo online
 

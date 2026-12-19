@@ -1,6 +1,7 @@
 node_modules/
 dist/
 www/lib/
+www/fonts/
 android/
 android/app/build/
 android/.gradle/
