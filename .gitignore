@@ -1,0 +1,10 @@
+node_modules/
+dist/
+www/lib/
+android/
+android/app/build/
+android/.gradle/
+android/build/
+*.apk
+*.keystore
+.env
